@@ -14,6 +14,30 @@ class IVONState(NamedTuple):
     weight_decay: jax.Array
 
 
+def ivon_mean_params(params: optax.Params, opt_state: IVONState) -> optax.Params:
+    if not isinstance(opt_state, IVONState):
+        raise ValueError(f'Expected IVONState, got {type(opt_state)}')
+    
+    eps = jax.lax.cond(
+                opt_state.is_perturbed,
+                lambda _: optax.tree.random_like(opt_state.noise_key, params),
+                lambda _: optax.tree.zeros_like(params),
+                operand=None,
+            )
+    std = _compute_std(ivon_state=opt_state.inner_state[0], weight_decay=opt_state.weight_decay, ess=opt_state.ess)
+    perturbation = optax.tree.mul(eps, std)
+    return optax.tree.sub(params, perturbation)
+
+
+def ivon_sample_params(key: jax.Array, params: optax.Params, opt_state: IVONState) -> optax.Params: 
+    mean = ivon_mean_params(params=params, opt_state=opt_state)
+    std = _compute_std(ivon_state=opt_state.inner_state[0], weight_decay=opt_state.weight_decay, ess=opt_state.ess)
+
+    eps = optax.tree.random_like(key, params)
+    return optax.tree.add(mean, optax.tree.mul(std, eps))
+    
+
+
 def ivon(
     learning_rate: optax.ScalarOrSchedule,
     ess: float,
