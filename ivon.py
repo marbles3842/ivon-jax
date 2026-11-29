@@ -5,6 +5,114 @@ from jax import tree
 import jax.numpy as jnp
 
 
+class IVONState(NamedTuple):
+    inner_state: optax.OptState
+    rng_key: jax.Array
+    noise_key: jax.Array
+    is_perturbed: jax.Array
+    ess: jax.Array
+    weight_decay: jax.Array
+
+
+def ivon(
+    learning_rate: optax.ScalarOrSchedule,
+    ess: float,
+    key: jax.Array,
+    mc_steps: int,
+    beta1: float = 0.9,
+    beta2: float = 0.99999,
+    hessian_init: float = 1.0,
+    weight_decay: float = 1e-4,
+    rescale_lr: bool = True,
+    clip_radius: float = float("inf"),
+) -> optax.GradientTransformation:
+
+    lr_scale = (
+        (
+            optax.scale_by_learning_rate(learning_rate),
+            optax.scale(hessian_init + weight_decay),
+        )
+        if rescale_lr
+        else (optax.scale_by_learning_rate(learning_rate),)
+    )
+
+    cr_transform = (optax.clip(clip_radius),) if clip_radius < float("inf") else ()
+
+    inner_tx = optax.chain(
+        scale_by_ivon(
+            beta1=beta1,
+            beta2=beta2,
+            hess_init=hessian_init,
+            weight_decay=weight_decay,
+        ),
+        *cr_transform,
+        *lr_scale,
+    )
+
+    def init(params: optax.Params) -> IVONState:
+        rng_key, noise_key = jax.random.split(key, num=2)
+        return IVONState(
+            inner_state=inner_tx.init(params=params),
+            is_perturbed=jnp.array(False, dtype=jnp.bool),
+            rng_key=rng_key,
+            noise_key=noise_key,
+            ess=jnp.array(ess, dtype=jnp.float32),
+            weight_decay=jnp.array(weight_decay, dtype=jnp.float32),
+        )
+
+    def update(
+        updates: optax.Updates,
+        state: IVONState,
+        params: optax.Params,
+    ) -> tuple[optax.Updates, IVONState]:
+
+        eps = jax.lax.cond(
+            state.is_perturbed,
+            lambda _: optax.tree.random_like(state.noise_key, params),
+            lambda _: optax.tree.zeros_like(params),
+            operand=None,
+        )
+        std = _compute_std(
+            ivon_state=state.inner_state[0], weight_decay=weight_decay, ess=ess
+        )
+        perturbation = optax.tree.mul(eps, std)
+        mean = optax.tree.sub(params, perturbation)
+
+        hess_est = jax.lax.cond(
+            state.is_perturbed,
+            lambda _: tree.map(lambda g, e, s: g * e / s, updates, eps, std),
+            lambda _: state.inner_state[0].hess,
+            operand=None,
+        )
+
+        mean_update, inner_state = inner_tx.update(
+            updates=updates,
+            state=state.inner_state,
+            params=mean,
+            hess_estimate=hess_est,
+        )
+
+        rng_key, next_noise_key = jax.random.split(state.rng_key, num=2)
+        next_eps = optax.tree.random_like(rng_key=next_noise_key, target_tree=params)
+        next_std = _compute_std(
+            ivon_state=inner_state[0], weight_decay=weight_decay, ess=ess
+        )
+        next_perturbation = optax.tree.mul(next_eps, next_std)
+
+        updates = optax.tree.sub(
+            optax.tree.add(mean_update, next_perturbation), perturbation
+        )
+
+        return updates, state._replace(
+            inner_state=inner_state,
+            rng_key=rng_key,
+            noise_key=next_noise_key,
+            is_perturbed=jnp.asarray(True),
+        )
+        
+    return optax.GradientTransformation(init=init, update=update)
+
+
 class ScaleByIVONState(NamedTuple):
     hess: optax.Updates
     momentum: optax.Updates
@@ -67,11 +175,21 @@ def scale_by_ivon(
         update=update,
     )
 
+
 def _update_hessian(
     hess: optax.Updates, hess_estimate: optax.Updates, beta2: float, weight_decay: float
 ):
     def update(h, h_hat):
         delta = h_hat - h
-        return h + (1 - beta2) * delta + 0.5 * (1 - beta2) ** 2 * delta ** 2 / (h + weight_decay)
+        return (
+            h
+            + (1 - beta2) * delta
+            + 0.5 * (1 - beta2) ** 2 * delta**2 / (h + weight_decay)
+        )
 
     return tree.map(update, hess, hess_estimate)
+
+
+def _compute_std(ivon_state: ScaleByIVONState, weight_decay: float, ess: float):
+    precision = tree.map(lambda h: ess * (h + weight_decay), ivon_state.hess)
+    return tree.map(jax.lax.rsqrt, precision)
