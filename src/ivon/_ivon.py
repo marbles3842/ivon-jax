@@ -9,7 +9,7 @@ from jax import tree
 class IVONState(NamedTuple):
     inner_state: optax.OptState
     rng_key: jax.Array
-    noise_key: jax.Array
+    perturbation: optax.Updates
     grad_acc: optax.Updates | None
     hess_acc: optax.Updates | None
     is_perturbed: jax.Array
@@ -90,17 +90,16 @@ def ivon(
     )
 
     def init(params: optax.Params) -> IVONState:
-        rng_key, noise_key = jax.random.split(key, num=2)
         acc = optax.tree.zeros_like(params) if mc_steps > 1 else None
         return IVONState(
             inner_state=inner_tx.init(params=params),
             is_perturbed=jnp.array(False, dtype=jnp.bool),
-            rng_key=rng_key,
-            noise_key=noise_key,
+            rng_key=key,
+            perturbation = optax.tree.zeros_like(params),
             grad_acc=acc,
             hess_acc=acc,
-            ess=jnp.array(ess, dtype=jnp.float32),
-            weight_decay=jnp.array(weight_decay, dtype=jnp.float32),
+            ess=jnp.asarray(ess),
+            weight_decay=jnp.asarray(weight_decay),
             mc_step=jnp.array(0, dtype=jnp.int32),
         )
 
