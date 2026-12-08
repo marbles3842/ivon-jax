@@ -4,7 +4,7 @@ import numpy as np
 import optax
 import pytest
 
-from ivon import IVONState, ivon
+from ivon import IVONState, ivon, ivon_mean_params
 from ivon._ivon import _compute_std
 
 
@@ -64,16 +64,6 @@ def _assert_all_finite(tree, label: str = "tree") -> None:
         assert np.all(np.isfinite(arr)), f"Non-finite values in {label} leaf {idx}: {arr}"
 
 
-def _recover_mean(
-    params: optax.Params, state: IVONState, ess: float, weight_decay: float
-) -> optax.Params:
-    std = _compute_std(
-        ivon_state=state.inner_state[0], weight_decay=weight_decay, ess=ess
-    )
-    eps = optax.tree.random_like(state.noise_key, params)
-    return jax.tree_util.tree_map(lambda p, s, e: p - s * e, params, std, eps)
-
-
 def test_step0_bootstrap() -> None:
     lr = 0.05
     ess = 100
@@ -120,7 +110,8 @@ def test_step0_bootstrap() -> None:
         lambda p, g: p - lr * (g + wd * p), params_0, grads_0
     )
     sigma_1 = 1.0 / jnp.sqrt(ess * (hess_init + wd))
-    eps_1 = optax.tree.random_like(state_1.noise_key, params_0)
+    _, noise_key_1 = jax.random.split(state_0.rng_key, num=2)
+    eps_1 = optax.tree.random_like(noise_key_1, params_0)
     expected_params_1 = jax.tree_util.tree_map(
         lambda m, e: m + sigma_1 * e, m_1, eps_1
     )
@@ -163,7 +154,7 @@ def test_teleporting_noise_cancellation() -> None:
         )
         assert max_diff > 1e-4, f"Params were not perturbed at step {step}"
 
-        recovered_mean = _recover_mean(params, state, ess=ess, weight_decay=wd)
+        recovered_mean = ivon_mean_params(params, state)
         _assert_trees_allclose(recovered_mean, params_init, rtol=1e-5, atol=1e-5)
 
 
@@ -203,9 +194,7 @@ def test_analytical_quadratic_recovery() -> None:
         scan_step, (params_init, state_init), xs=None, length=6000
     )
 
-    recovered_mean = _recover_mean(
-        final_params, final_state, ess=ess, weight_decay=wd
-    )
+    recovered_mean = ivon_mean_params(final_params, final_state)
     expected_mean = b / (d + wd)
     final_hess = final_state.inner_state[0].hess
 
@@ -255,6 +244,7 @@ def test_algorithm1_parity_10_steps(clip_radius: float, rescale_lr: bool) -> Non
     params_ref = mean_ref
 
     clipped_any = False
+    prev_noise_key = None
 
     for step_idx in range(10):
         # Deterministic gradients large enough to trigger clip_radius=0.5
@@ -265,7 +255,7 @@ def test_algorithm1_parity_10_steps(clip_radius: float, rescale_lr: bool) -> Non
             lambda x: np.asarray(x, dtype=np.float64), grads
         )
 
-        prev_noise_key = state.noise_key
+        _, next_noise_key = jax.random.split(state.rng_key, num=2)
         updates, state = tx.update(grads, state, params)
         params = optax.apply_updates(params, updates)
 
@@ -318,8 +308,9 @@ def test_algorithm1_parity_10_steps(clip_radius: float, rescale_lr: bool) -> Non
 
         next_eps_np = jax.tree_util.tree_map(
             lambda x: np.asarray(x, dtype=np.float64),
-            optax.tree.random_like(state.noise_key, params_0),
+            optax.tree.random_like(next_noise_key, params_0),
         )
+        prev_noise_key = next_noise_key
         next_std_ref = jax.tree_util.tree_map(
             lambda h: 1.0 / np.sqrt(ess * (h + wd)), h_ref
         )
@@ -369,7 +360,7 @@ def test_large_ess_overflow_immunity() -> None:
         updates, state = tx.update(large_grads, state, params)
         params = optax.apply_updates(params, updates)
         std = _compute_std(
-            ivon_state=state.inner_state[0], weight_decay=wd, ess=ess
+            hess=state.inner_state[0].hess, weight_decay=wd, ess=ess
         )
 
         _assert_all_finite(state.inner_state[0].hess, label=f"hess@step{step}")

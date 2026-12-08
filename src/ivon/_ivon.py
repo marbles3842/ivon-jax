@@ -21,7 +21,7 @@ class IVONState(NamedTuple):
 def ivon_mean_params(params: optax.Params, opt_state: IVONState) -> optax.Params:
     if not isinstance(opt_state, IVONState):
         raise ValueError(f"Expected IVONState, got {type(opt_state)}")
-    
+
     return optax.tree.sub(params, opt_state.perturbation)
 
 
@@ -29,14 +29,17 @@ def ivon_sample_params(
     key: jax.Array, params: optax.Params, opt_state: IVONState
 ) -> optax.Params:
     std = _compute_std(
-        ivon_state=opt_state.inner_state[0],
+        hess=opt_state.inner_state[0].hess,
         weight_decay=opt_state.weight_decay,
         ess=opt_state.ess,
     )
     eps = optax.tree.random_like(key, params)
     return tree.map(
         lambda p, pert, s, e: (p - pert) + s * e,
-        params, opt_state.perturbation, std, eps,
+        params,
+        opt_state.perturbation,
+        std,
+        eps,
     )
 
 
@@ -80,14 +83,13 @@ def ivon(
     )
 
     def init(params: optax.Params) -> IVONState:
-        acc = optax.tree.zeros_like(params) if mc_steps > 1 else None
         return IVONState(
             inner_state=inner_tx.init(params=params),
             is_perturbed=jnp.array(False, dtype=jnp.bool),
             rng_key=key,
-            perturbation = optax.tree.zeros_like(params),
-            grad_acc=acc,
-            hess_acc=acc,
+            perturbation=optax.tree.zeros_like(params),
+            grad_acc=optax.tree.zeros_like(params) if mc_steps > 1 else None,
+            hess_acc=optax.tree.zeros_like(params) if mc_steps > 1 else None,
             ess=jnp.asarray(ess),
             weight_decay=jnp.asarray(weight_decay),
             mc_step=jnp.array(0, dtype=jnp.int32),
@@ -98,23 +100,19 @@ def ivon(
         state: IVONState,
         params: optax.Params,
     ) -> tuple[optax.Updates, IVONState]:
-        eps = jax.lax.cond(
-            state.is_perturbed,
-            lambda _: optax.tree.random_like(state.noise_key, params),
-            lambda _: optax.tree.zeros_like(params),
-            operand=None,
-        )
-        std = _compute_std(
-            ivon_state=state.inner_state[0], weight_decay=weight_decay, ess=ess
-        )
-        perturbation = optax.tree.mul(eps, std)
+
+        perturbation = state.perturbation
         mean = optax.tree.sub(params, perturbation)
 
-        hess_est = jax.lax.cond(
-            state.is_perturbed,
-            lambda _: tree.map(lambda g, e, s: g * e / s, updates, eps, std),
-            lambda _: state.inner_state[0].hess,
-            operand=None,
+        hess_est = tree.map(
+            lambda g, pert, h: jnp.where(
+                state.is_perturbed,
+                g * pert * (ess * (h + weight_decay)),
+                h,
+            ),
+            updates,
+            perturbation,
+            state.inner_state[0].hess,
         )
 
         rng_key, next_noise_key = jax.random.split(state.rng_key, num=2)
@@ -127,30 +125,29 @@ def ivon(
                 params=mean,
                 hess_estimate=hess_est,
             )
-            next_std = _compute_std(
-                ivon_state=inner_state[0], weight_decay=weight_decay, ess=ess
-            )
-            next_perturbation = optax.tree.mul(next_eps, next_std)
+            
+            next_perturbation = _next_perturbation(weight_decay=weight_decay, ess=ess, noise=next_eps, hess=inner_state[0].hess)
             out_updates = optax.tree.sub(
-                optax.tree.add(mean_update, next_perturbation), perturbation
-            )
+                            optax.tree.add(mean_update, next_perturbation), perturbation
+                        )
+        
             return out_updates, state._replace(
                 inner_state=inner_state,
                 rng_key=rng_key,
-                noise_key=next_noise_key,
+                perturbation = next_perturbation,
                 is_perturbed=jnp.asarray(True),
             )
 
         current_mc_step = optax.safe_increment(state.mc_step)
-        grad_acc = optax.tree.add_scale(state.grad_acc, 1.0 / mc_steps, updates)
-        hess_acc = optax.tree.add_scale(state.hess_acc, 1.0 / mc_steps, hess_est)
-
+        grad_acc = optax.tree.add(state.grad_acc, updates)
+        hess_acc = optax.tree.add(state.hess_acc, hess_est)
+        
         def update_inner_step() -> tuple[optax.Updates, IVONState]:
-            next_perturbation = optax.tree.mul(next_eps, std)
+            next_perturbation = _next_perturbation(weight_decay=weight_decay, ess=ess, noise=next_eps, hess=state.inner_state[0].hess)
             out_updates = optax.tree.sub(next_perturbation, perturbation)
             return out_updates, state._replace(
                 rng_key=rng_key,
-                noise_key=next_noise_key,
+                perturbation = next_perturbation,
                 grad_acc=grad_acc,
                 hess_acc=hess_acc,
                 is_perturbed=jnp.asarray(True),
@@ -159,22 +156,19 @@ def ivon(
 
         def update_outer_step() -> tuple[optax.Updates, IVONState]:
             mean_update, inner_state = inner_tx.update(
-                updates=grad_acc,
+                updates=optax.tree.scale(1.0/mc_steps, grad_acc),
                 state=state.inner_state,
                 params=mean,
-                hess_estimate=hess_acc,
+                hess_estimate=optax.tree.scale(1.0/mc_steps, hess_acc),
             )
-            next_std = _compute_std(
-                ivon_state=inner_state[0], weight_decay=weight_decay, ess=ess
-            )
-            next_perturbation = optax.tree.mul(next_eps, next_std)
+            next_perturbation = _next_perturbation(weight_decay=weight_decay, ess=ess, noise=next_eps, hess=inner_state[0].hess)
             out_updates = optax.tree.sub(
                 optax.tree.add(mean_update, next_perturbation), perturbation
             )
             return out_updates, state._replace(
                 inner_state=inner_state,
                 rng_key=rng_key,
-                noise_key=next_noise_key,
+                perturbation = next_perturbation,
                 grad_acc=optax.tree.zeros_like(params),
                 hess_acc=optax.tree.zeros_like(params),
                 is_perturbed=jnp.asarray(True),
@@ -267,6 +261,9 @@ def _update_hessian(
     return tree.map(update, hess, hess_estimate)
 
 
-def _compute_std(ivon_state: ScaleByIVONState, weight_decay: float, ess: float):
-    precision = tree.map(lambda h: ess * (h + weight_decay), ivon_state.hess)
-    return tree.map(jax.lax.rsqrt, precision)
+def _compute_std(hess: optax.Updates, weight_decay: float, ess: float):
+    return tree.map(lambda h: jax.lax.rsqrt(ess * (h + weight_decay)), hess)
+
+def _next_perturbation(weight_decay: float, ess: float, noise: optax.Updates, hess: optax.Updates):
+    std = _compute_std(hess=hess, weight_decay=weight_decay, ess=ess)
+    return tree.map(lambda eps, s: eps * s, noise, std)
