@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ivon-jax"
+version = "0.1.0"
+description = "Improved Variational Online Newton (IVON) optimizer for JAX/Optax."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "jax",
+    "optax",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pylint",
+    "pytest",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ivon"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

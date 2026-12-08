@@ -4,7 +4,8 @@ import numpy as np
 import optax
 import pytest
 
-from ivon import IVONState, _compute_std, ivon
+from ivon import IVONState, ivon
+from ivon._ivon import _compute_std
 
 
 def _make_nested_params() -> dict:

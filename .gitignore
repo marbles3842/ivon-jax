@@ -3,4 +3,14 @@ __pycache__/
 *.py[codz]
 *$py.class
 
+# Packaging / build artifacts
+build/
+dist/
+*.egg-info/
+
+# Environments & test caches
+.venv/
+.pytest_cache/
+
+# Editor
 .vscode/

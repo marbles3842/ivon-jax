@@ -4,7 +4,8 @@ import numpy as np
 import optax
 import pytest
 
-from ivon import ScaleByIVONState, _update_hessian, scale_by_ivon
+from ivon import ScaleByIVONState, scale_by_ivon
+from ivon._ivon import _update_hessian
 
 
 def _make_nested_params() -> dict:

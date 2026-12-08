@@ -5,17 +5,12 @@ echo "==> Running pylint (pre-push)..."
 PY_FILES=$(git ls-files '*.py')
 if [ -n "$PY_FILES" ]; then
   # shellcheck disable=SC2086
-  uv run --python 3.12 \
-    --with jax \
-    --with optax \
-    --with pytest \
-    --with pylint \
+  uv run --no-project --python 3.12 \
+    --with-editable ".[dev]" \
     pylint --fail-under=8.5 $PY_FILES
 fi
 
 echo "==> Running pytest (pre-push)..."
-uv run --python 3.12 \
-  --with jax \
-  --with optax \
-  --with pytest \
+uv run --no-project --python 3.12 \
+  --with-editable ".[dev]" \
   python -m pytest -v
